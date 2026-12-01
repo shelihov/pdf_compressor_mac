@@ -1,0 +1,30 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Сборка приложения
+build/
+dist/
+
+# Секреты и сертификаты
+.env
+.env.*
+certs/
+*.pem
+*.key
+
+# Временные PDF
+input_*.pdf
+compressed_*.pdf
+iphone_pdf_*.pdf
+test.pdf
+
+# База данных, если появится
+*.db
+
+# VS Code local settings
+.vscode/
