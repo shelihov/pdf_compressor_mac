@@ -3,6 +3,7 @@ import secrets
 import subprocess
 import tempfile
 import threading
+from urllib.parse import unquote
 
 import pymupdf
 
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit, parse_qs
 from PySide6.QtCore import QObject, Signal
 
 
-MAX_FILE_SIZE = 15 * 1024 * 1024
+MAX_FILE_SIZE = 50 * 1024 * 1024
 
 HTML_PAGE = """
 <!doctype html>
@@ -53,7 +54,7 @@ button {
 
 <form id="upload-form">
 <input id="pdf" type="file"
-       accept=".pdf,application/pdf" required>
+       accept=".pdf,application/pdf" multiple required>
 <br>
 <button type="submit">Отправить на Mac</button>
 </form>
@@ -61,31 +62,60 @@ button {
 <p id="status"></p>
 </main>
 
+
 <script>
 document.getElementById("upload-form")
     .addEventListener("submit", async function(event) {
         event.preventDefault();
 
-        const file = document.getElementById("pdf").files[0];
-        if (!file) return;
+        const files = Array.from(
+            document.getElementById("pdf").files
+        );
 
         const status = document.getElementById("status");
-        status.textContent = "Передача файла...";
+        const button = this.querySelector("button");
 
-        try {
-            const response = await fetch(
-                "/upload" + window.location.search,
-                {
-                    method: "POST",
-                    headers: {"Content-Type": "application/pdf"},
-                    body: file
+        button.disabled = true;
+
+        let sent = 0;
+        let failed = 0;
+
+        for (const file of files) {
+            status.textContent =
+                `Отправка ${sent + failed + 1} из ${files.length}: ${file.name}`;
+
+            if (file.size > 50 * 1024 * 1024) {
+                failed++;
+                continue;
+            }
+
+            try {
+                const response = await fetch(
+                    "/upload" + window.location.search,
+                    {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/pdf",
+                            "X-Filename": encodeURIComponent(file.name)
+                        },
+                        body: file
+                    }
+                );
+
+                if (response.ok) {
+                    sent++;
+                } else {
+                    failed++;
                 }
-            );
-
-            status.textContent = await response.text();
-        } catch (error) {
-            status.textContent = "Ошибка соединения с Mac";
+            } catch (error) {
+                failed++;
+            }
         }
+
+        status.textContent =
+            `Готово! Отправлено: ${sent}. Ошибок: ${failed}.`;
+
+        button.disabled = false;
     });
 </script>
 </body>
@@ -112,7 +142,7 @@ def get_mac_ip():
 
 
 class PDFReceiver(QObject):
-    received = Signal(str)
+    received = Signal(str, str)
     error = Signal(str)
 
     def __init__(self):
@@ -120,7 +150,7 @@ class PDFReceiver(QObject):
 
         self.token = secrets.token_urlsafe(20)
         self.server = None
-        self.uploaded = False
+        self.upload_count = 0
         self.lock = threading.Lock()
 
     def start(self):
@@ -172,7 +202,7 @@ class PDFReceiver(QObject):
                     return
 
                 if size <= 0 or size > MAX_FILE_SIZE:
-                    self.respond(413, "Максимальный размер — 15 МБ")
+                    self.respond(413, "Максимальный размер — 50 МБ")
                     return
 
                 data = self.rfile.read(size)
@@ -189,10 +219,33 @@ class PDFReceiver(QObject):
                     self.respond(400, "Не удалось открыть PDF")
                     return
 
+                
                 with receiver.lock:
-                    if receiver.uploaded:
-                        self.respond(409, "Файл уже получен")
+                    if receiver.upload_count >= 20:
+                        self.respond(
+                            429,
+                            "Лимит: 20 PDF за одну сессию"
+                        )
                         return
+
+                    raw_name = unquote(
+                        self.headers.get(
+                            "X-Filename",
+                            "document.pdf"
+                        )
+                    )
+
+                    safe_name = os.path.basename(
+                        raw_name.replace("\\", "/")
+                    )
+
+                    stem = os.path.splitext(safe_name)[0]
+                    stem = "".join(
+                        char for char in stem
+                        if char.isprintable()
+                    )[:100].strip() or "document"
+
+                    original_name = f"{stem}.pdf"
 
                     try:
                         with tempfile.NamedTemporaryFile(
@@ -203,13 +256,23 @@ class PDFReceiver(QObject):
                             temp.write(data)
                             path = temp.name
                     except OSError:
-                        self.respond(500, "Ошибка сохранения на Mac")
+                        self.respond(
+                            500,
+                            "Ошибка сохранения на Mac"
+                        )
                         return
 
-                    receiver.uploaded = True
+                    receiver.upload_count += 1
 
-                self.respond(200, "✅ PDF успешно отправлен на Mac")
-                receiver.received.emit(path)
+                self.respond(
+                    200,
+                    "✅ PDF успешно отправлен на Mac"
+                )
+
+                receiver.received.emit(
+                    path,
+                    original_name
+                )
 
         self.server = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
         self.server.daemon_threads = True
